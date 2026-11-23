@@ -3,171 +3,112 @@
 ## 1. Overview
 
 A distributed image processing (OCR) pipeline where:
-- A minimal web frontend uploads images and displays extracted text results.
-- A .NET backend orchestrates the flow, stores results, and exposes a REST API.
-- **Apache Kafka** acts as the message backbone — distributing work to workers and carrying results back.
-- One or more **Python worker nodes** run on separate machines, each hosting an OCR model. They consume tasks from Kafka, process images, and publish results back.
+- A minimal **React** web frontend uploads images and displays extracted text results.
+- A lightweight **Python FastAPI gateway** bridges HTTP requests from the browser to **Apache Kafka**, tracks discovered workers, and stores job results.
+- **Apache Kafka** acts as both the **message backbone and load balancer** — distributing tasks across workers via consumer groups and partitions.
+- One or more **Python worker nodes** run on separate machines/containers, each hosting an OCR model. Each node processes **1 OCR task at a time** (synchronous pull → OCR → publish → commit) for simplicity and predictable resource usage.
 
 ### Course Goals Demonstrated
 | Concept | Where it shows up |
 |---------|-------------------|
-| Message queuing / pub-sub | Kafka topics (`ocr-tasks`, `ocr-results`, `worker-metrics`) |
-| Load distribution | Kafka consumer groups — each task processed by exactly one worker |
-| Decoupling | Frontend ↔ API ↔ Workers are fully async; no direct node-to-node HTTP for work |
-| Fault tolerance | If a worker dies, its tasks are re-assigned to another consumer in the group |
-| Metrics / observability | Workers publish CPU/RAM/queue-depth metrics to a dedicated topic |
-| Multi-language distributed system | C# (orchestrator) + Python (workers) communicating via a broker |
+| Message queuing / pub-sub | Kafka topics (`ocr-tasks`, `ocr-results`, `worker-metrics`, `worker-control`) |
+| Load distribution | Kafka consumer groups + partitions sized to total host capacity |
+| Dynamic node discovery & autoscaling | Host Agents advertise capacity; FastAPI scales `0 → N` worker containers on demand (`> 60 s` idle self-delete) |
+| Decoupling | Frontend ↔ Gateway ↔ Workers are fully async; no direct node-to-node HTTP for work |
+| Fault tolerance | If a worker dies, its heartbeat times out and Kafka rebalances its partition to another consumer |
+| Metrics / observability | Workers & Host Agents publish CPU/RAM/AVX2/capacity metrics every 5 s to `worker-metrics` |
 
 ---
 
 ## 2. Architecture
 
 ```mermaid
-graph TB
-    subgraph Client
-        FE[Frontend<br/>React or Angular<br/>Upload + Results UI]
-    end
-
-    subgraph Server "Server (single machine)"
-        API[.NET Web API<br/>REST + Kafka producer/consumer]
-        DB[(SQLite / Postgres<br/>Results store)]
-    end
-
-    subgraph Kafka Cluster
-        KT[Topic: ocr-tasks]
-        KR[Topic: ocr-results]
-        KM[Topic: worker-metrics]
-    end
-
-    subgraph Workers "Worker Nodes (separate machines)"
-        W1[Worker 1<br/>Python + OCR model<br/>Kafka consumer]
-        W2[Worker 2<br/>Python + OCR model<br/>Kafka consumer]
-        WN[Worker N ...]
-    end
-
-    FE -->|POST /api/images (upload)| API
-    FE -->|GET /api/results/{id}| API
-    API -->|publish task| KT
-    KT -->|consume| W1
-    KT -->|consume| W2
-    KT -->|consume| WN
-    W1 -->|publish result| KR
-    W2 -->|publish result| KR
-    WN -->|publish result| KR
-    KR -->|consume + store| API
-    API --> DB
-    W1 -->|publish metrics| KM
-    W2 -->|publish metrics| KM
-    KM -->|consume (optional dashboard)| API
+flowchart LR
+    UI[React UI] -->|Upload / Poll| GW["FastAPI Gateway<br/>HTTP ↔ Kafka + Scaler"]
+    GW -->|ocr-tasks| K[("Apache Kafka<br/>tasks · results<br/>metrics · control")]
+    K -->|ocr-results & metrics| GW
+    GW -.->|worker-control| HA["Host Agent<br/>Docker SDK (max 8 slots)"]
+    HA -.->|"spawn --rm (0..N)"| W["Worker Containers<br/>1 AVX2 P-core · 2 GB<br/>1 task · >60s idle exit"]
+    K -->|1 partition / task| W
+    W -->|results & heartbeats| K
 ```
 
-### Key Architectural Decision: Pull, Not Push
-
-> **Your original idea:** .NET "dispatches requests to nodes" that listen on a port.
->
-> **Revised approach:** Workers are Kafka *consumers*. They connect **out** to the broker and pull tasks. No inbound ports needed on worker machines, no central dispatcher tracking who's free, and if a worker crashes Kafka automatically reassigns its partition to another consumer.
-
-This is simpler, more secure (firewall: workers only need outbound access to the Kafka broker), and scales naturally — just add another consumer to the group.
+### Key Architectural Decisions
+1. **No central "general manager" backend:** FastAPI is strictly a thin HTTP ↔ Kafka bridge and result/status cache. It never decides which worker gets which task — **Kafka handles all load balancing** via consumer group `ocr-workers`.
+2. **Pull, not push:** Workers make **outbound** connections to Kafka only. No inbound ports on worker machines, and no static list of worker IPs in `.env`.
+3. **1 OCR task at a time per node:** Each worker runs a single-threaded synchronous loop (`poll() → OCR → produce result → commit()`), matching its 1-core hardware limit.
 
 ---
 
 ## 3. Components in Detail
 
-### 3.1 Frontend (React or Angular)
+### 3.1 Frontend (React + Vite)
+**Scope:** Deliberately minimal single-page app.
+- Upload form (drag-drop or file picker, supports PNG/JPG/TIFF).
+- Job list with status badges: `queued → processing → done / failed`, plus extracted text.
+- Simple **Workers panel** showing discovered active nodes, CPU/RAM usage, and idle/busy status.
+- Polls `GET /api/jobs` and `GET /api/workers` every 2–3 s.
 
-**Scope:** Deliberately minimal.
-- Upload form (drag-drop or file picker, supports PNG/JPG/TIFF/PDF).
-- Shows a list of submitted jobs with status: `queued → processing → done / failed`.
-- Displays extracted text when result is ready.
-- Polls `GET /api/jobs/{id}` every 2–3 s (or use SSE/WebSocket if you want to be fancy).
+### 3.2 Python FastAPI Gateway (HTTP bridge + Scale Coordinator)
+**Role:** Exists because web browsers cannot speak Kafka's binary TCP protocol, and to coordinate on-demand container scaling without races across hosts. It does **not** assign individual tasks to specific workers — Kafka still handles all task distribution. It:
+1. Accepts image uploads (`POST /api/images`) and produces a task message to `ocr-tasks` (keyed by `job_id` for round-robin partition spread).
+2. Consumes `ocr-results` and updates the job record in SQLite / memory.
+3. Consumes `worker-metrics` to maintain a **live worker & host capacity registry**.
+4. Uses `confluent_kafka.admin.AdminClient` to ensure `ocr-tasks` has partitions matching total advertised host capacity (e.g. `8` partitions for an 8-slot host).
+5. Monitors queued `ocr-tasks` lag vs. active workers and sends scale-up requests (`desired_workers`) to the **Host Agent** (via `worker-control` topic or local HTTP) when work is queued.
+6. Exposes `GET /api/jobs/{id}`, `GET /api/jobs`, and `GET /api/workers` for the frontend.
 
-**Recommendation:** **React + Vite** — faster setup, smaller bundle, easier to keep "very minimal." Angular is fine too but has more boilerplate for a single-page form.
+**Tech:** Python 3.10+, FastAPI, Uvicorn, `confluent-kafka`, SQLite (or in-memory dict for v1).
 
-**Tech:** React 18+, TypeScript, plain CSS or Tailwind. No router needed (single page).
+### 3.3 Apache Kafka (Message Backbone & Load Balancer)
+**Role:** Distributes tasks across workers and carries results/heartbeats/scale signals.
 
-### 3.2 .NET Backend (the orchestrator)
+| Topic | Producer | Consumer | Partitions | Message shape |
+|-------|----------|----------|------------|---------------|
+| `ocr-tasks` | FastAPI Gateway | Python workers (group `ocr-workers`) | Scaled to `sum(max_slots)` | `{ job_id, image_b64, lang }` |
+| `ocr-results` | Python workers | FastAPI Gateway | 1 | `{ job_id, worker_id, status, text?, error? }` |
+| `worker-metrics` | Workers & Host Agents | FastAPI Gateway | 1 | Worker `{ worker_id, cluster_id, cpu_percent, ram_percent, status, avx2, ts }` / Host `{ host_id, cluster_id, max_slots, active_workers, ts }` |
+| `worker-control` | FastAPI Gateway | Host Agents | 1 | `{ host_id, cluster_id, desired_workers }` |
 
-**Role:** The only component the frontend talks to. It:
-1. Accepts image uploads (`POST /api/images`).
-2. Stores the image (see §4 "Image Distribution").
-3. Publishes a task message to Kafka topic `ocr-tasks`.
-4. Consumes from `ocr-results` topic, stores results in DB.
-5. Exposes `GET /api/jobs/{id}` and `GET /api/jobs` for the frontend.
-6. (Optional) Consumes `worker-metrics` and exposes a simple `/api/metrics` endpoint for a dashboard view.
+**Setup:** Single-broker **Docker Compose** in KRaft mode (`bitnami/kafka:3.7`, no ZooKeeper).
 
-**Tech:** .NET 8, ASP.NET Core Web API.
-- Kafka client: **Confluent.Kafka** (official librdkafka binding).
-- DB: **SQLite** (zero-config, fine for a course project) or PostgreSQL if you want to show off.
-- Image storage: local disk under a known path, OR base64-in-message (see §4).
+### 3.4 Node Discovery, On-Demand Scaling & `.env` Configuration
+Because workers **connect out** to Kafka rather than listening for HTTP calls, **you do not need worker IP addresses or per-worker API keys in `.env`**.
 
-### 3.3 Apache Kafka
+- **Host Agent (`host_agent.py` with Docker SDK):**
+  - Runs on each Docker host (or the single host machine) and advertises its configured capacity in `.env`, e.g. on a 16-core / 32 GB server: `MAX_WORKERS=8` and `P_CORE_LIST=0,1,2,3,4,5,6,7` (leaving headroom for OS/Kafka and excluding Intel E-cores).
+  - Starts with **0 worker containers running** by default.
+  - Listens for FastAPI's `desired_workers` signal (via `worker-control` or local HTTP) and spawns containers on demand using `--cpus=1`, `--memory=2g`, `--cpuset-cpus=<free P-core>`, and `--rm`.
+- **Auto-deletion on idle (`> 60 s`):**
+  - Each worker tracks `last_task_time`. If `consumer.poll()` returns no work for **more than 1 minute**, the worker calls `consumer.close()` (triggering a clean Kafka rebalance) and exits (`sys.exit(0)`). Docker's `--rm` flag automatically deletes the container and frees its P-core slot.
+- **Partition sizing:**
+  - The FastAPI gateway ensures `ocr-tasks` has `sum(max_slots)` partitions (e.g. `8` partitions for an 8-slot host) via `AdminClient.create_partitions()`, so containers spinning up from `0 → N` immediately receive partitions.
+- **Cluster organization (`machine1 → cluster-1`, `machine2 → cluster-2`):**
+  - Each host machine belongs to a named cluster configured in `.env` (`CLUSTER_ID=cluster-1` on `machine1`, `CLUSTER_ID=cluster-2` on `machine2`).
+  - Both the Host Agent and its spawned worker containers tag their heartbeats with `cluster_id` so FastAPI and the UI can group active nodes and capacity by cluster.
+- **Minimal `.env` setup:**
+  - **Gateway `.env`:** `KAFKA_BOOTSTRAP_SERVERS=localhost:9092` (plus optional `API_KEY` if you want to gate the public upload endpoint).
+  - **Host Agent `.env`:** `KAFKA_BOOTSTRAP_SERVERS=<tailscale-ip>:9092`, `HOST_ID=machine1`, `CLUSTER_ID=cluster-1`, `MAX_WORKERS=8`, `P_CORE_LIST=0,1,2,3,4,5,6,7`.
 
-**Role:** The message backbone. Three topics:
+### 3.5 Python Worker Nodes
+**Role:** Each worker is a single-process Python container/VM that:
+1. Connects to Kafka as a consumer in group `ocr-workers` with `enable.auto.commit=False`.
+2. Polls **1 message** from `ocr-tasks`.
+3. Decodes the image, runs OCR (`OcrEngine.extract()`), and publishes the result to `ocr-results`.
+4. Commits the Kafka offset (`consumer.commit()`) only after the result is published — guaranteeing **1 OCR task at a time per node**.
+5. Runs a lightweight background thread publishing heartbeats + CPU/RAM metrics to `worker-metrics` every 5 s.
 
-| Topic | Producer | Consumer | Message shape |
-|-------|----------|----------|---------------|
-| `ocr-tasks` | .NET API | Python workers (consumer group `ocr-workers`) | `{ job_id, image_path_or_base64, options }` |
-| `ocr-results` | Python workers | .NET API | `{ job_id, status, text?, error? }` |
-| `worker-metrics` | Python workers | .NET API (optional) | `{ worker_id, cpu%, ram%, queue_depth, timestamp }` |
+**Hard Resource & CPU Constraints (per worker node):**
+- **OS:** Linux (Ubuntu 22.04 LTS / Debian slim container).
+- **CPU:** **1 core** (`cpus: "1.0"` / `--cpus=1`), **AVX2-compatible P-cores only** — **no Intel E-cores** (hard limiter for consistent LSTM OCR inference performance; pin to P-cores via `taskset` / `--cpuset-cpus` on hybrid Intel hosts).
+- **RAM:** **2 GB** (`mem_limit: 2g` / `--memory=2g`).
+- **Concurrency:** **1 OCR task at a time** per worker (no internal task queue or worker thread pool).
 
-**Setup:** Run via **Docker Compose** in KRaft mode (no ZooKeeper since Kafka 3.x). Single broker is fine for the course; you can spin up 3 later to demo replication.
-
-```yaml
-# docker-compose.yml (sketch)
-services:
-  kafka:
-    image: bitnami/kafka:3.7
-    ports: ["9092:9092"]
-    environment:
-      - KAFKA_CFG_NODE_ID=0
-      - KAFKA_CFG_PROCESS_ROLES=controller,broker
-      - KAFKA_CFG_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093
-      - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://localhost:9092
-      - KAFKA_CFG_CONTROLLER_LISTENER_NAMES=CONTROLLER
-      - KAFKA_CFG_CONTROLLER_QUORUM_VOTERS=0@kafka:9093
-```
-
-### 3.4 Python Worker Nodes
-
-**Role:** Each worker is a small Python process that:
-1. Connects to Kafka as a consumer in group `ocr-workers`.
-2. Polls for messages from `ocr-tasks`.
-3. Downloads/reads the image, runs OCR, publishes result to `ocr-results`.
-4. Every N seconds, publishes its system metrics to `worker-metrics`.
-
-**Structure (per worker):**
-```
-worker/
-├── main.py          # Kafka consumer loop + OCR dispatch
-├── ocr_engine.py    # Black-box OCR interface (Tesseract 5 under the hood)
-├── metrics.py       # psutil-based system usage reporter
-├── config.py        # Broker address, topic names, worker_id
-└── requirements.txt # confluent-kafka, pytesseract, psutil
-```
-
-**Resource constraints (per worker):**
-- **OS:** Linux (any distro; Ubuntu 22.04 LTS recommended for Tesseract package availability).
-- **CPU:** ≤ 2 logical cores, **AVX2 required** (Tesseract's LSTM inference benefits; also ensures the image is not emulated on older hardware).
-- **RAM:** ≤ 2 GB.
-- These limits are enforced by the VM/container cgroup or Docker `--cpus` / `--memory` flags. The worker should be a single Python process + Tesseract library — no heavy frameworks.
-
-**Deployment model:**
-- Each worker runs on its own **Linux VM** (e.g., Hetzner, DigitalOcean, AWS t3-small) **or** as a **Docker container** on a host for local dev.
-- Docker containers make it trivial to scale up/down: `docker run --cpus=2 --memory=2g ocr-worker ...`.
-- For the course demo, 2–4 workers is plenty. Spin them up/down to show the system adapting.
-
-**Networking (Tailscale + Cloudflared):**
-- All machines (server + workers) join a **Tailscale mesh network** → gives every node a stable private IP regardless of NAT/ISP/firewall. Workers connect to the Kafka broker over the Tailscale IP, no port-forwarding needed.
-- **Cloudflared** (Cloudflare Tunnel) exposes the .NET Web API + frontend publicly for the live demo without opening inbound firewall ports. The tunnel terminates TLS at Cloudflare and forwards to the local server on `localhost`.
-- Net effect: zero inbound ports exposed on any machine. Workers reach Kafka via Tailscale; viewers reach the UI via the Cloudflare Tunnel URL.
-
-**Key properties:**
-- Listens on **no inbound port**. It only makes outbound connections to the Kafka broker (via Tailscale IP).
-- Each worker sets a unique consumer instance ID so Kafka tracks liveness.
-- If a worker crashes, its assigned partition is rebalanced to another consumer within `session.timeout.ms`.
+**Networking & Demo Serving (Tailscale + Nginx + Cloudflared):**
+- **Tailscale mesh:** All host machines (`machine1` / `cluster-1`, `machine2` / `cluster-2`, etc.) join a Tailscale network for zero-config LAN discovery with stable `100.x.y.z` IPs — no dynamic IP or strict NAT/port-forwarding issues.
+- **Nginx + Cloudflared:** For the live demo, **Nginx** serves the built React static bundle and reverse-proxies `/api/*` to the FastAPI gateway, while **Cloudflared** exposes Nginx over a public HTTPS tunnel with zero inbound ports open.
 
 **OCR engine — black-box interface:**
-The OCR engine is wrapped behind a single function so it can be swapped without touching the rest of the worker:
 ```python
 # ocr_engine.py
 from abc import ABC, abstractmethod
@@ -176,222 +117,94 @@ class OcrEngine(ABC):
     @abstractmethod
     def extract(self, image_bytes: bytes) -> str:
         """Accept raw image bytes (PNG/JPG/TIFF), return extracted text."""
-
-class TesseractEngine(OcrEngine):
-    def __init__(self, lang: str = "eng"):
-        self._lang = lang
-
-    def extract(self, image_bytes: bytes) -> str:
-        img = Image.open(io.BytesIO(image_bytes))
-        return pytesseract.image_to_string(img, lang=self._lang)
 ```
-The worker calls `engine.extract(bytes)` and doesn't care which engine is behind it. This makes it trivial to swap Tesseract for EasyOCR/PaddleOCR later without changing the Kafka protocol or the .NET side.
+Using `TesseractEngine` (Tesseract 5 via `pytesseract`) under this interface keeps the worker swappable (e.g. EasyOCR later) without touching Kafka or the gateway.
 
 ---
 
-## 4. Image Distribution (how workers get the image)
-
-This is the one part your plan didn't cover yet. Options:
+## 4. Image Distribution
 
 | Option | How | Trade-off |
 |--------|-----|-----------|
-| **A. Base64 in Kafka message** | .NET reads file → base64-encodes → puts in JSON message body | Simplest. Fine for images < ~5 MB. Wastes bandwidth but zero extra infra. |
-| **B. Shared object store (MinIO)** | .NET uploads to MinIO, message contains a URL/key. Workers pull from MinIO. | Cleaner at scale. Adds one more Docker container. S3-compatible API. |
-| **C. HTTP file endpoint on .NET** | .NET serves uploaded files at `GET /files/{id}`. Workers download via HTTP. | Simple, but now workers need an inbound route to the .NET server (defeats the "no inbound" benefit). |
-
-**Recommendation:** Start with **Option A** (base64) for simplicity. If you have time, upgrade to **Option B** (MinIO in Docker Compose) as a stretch goal — it demonstrates object storage and keeps Kafka messages small.
+| **A. Base64 in Kafka message (v1)** | Gateway base64-encodes uploaded image → puts in `ocr-tasks` JSON | Zero extra infra; works cleanly for images < 5 MB (set `KAFKA_CFG_MESSAGE_MAX_BYTES=5242880`). |
+| **B. MinIO object store (stretch)** | Gateway uploads to MinIO, sends object key in Kafka | Keeps Kafka messages tiny; adds one Docker container. |
 
 ---
 
 ## 5. Data Flow (end-to-end)
 
 ```
-1. User drops an image on the frontend.
-2. Frontend POSTs multipart/form-data to .NET API: POST /api/images
-3. .NET saves image, creates a job record (status=queued), publishes to `ocr-tasks`:
-   { "job_id": "abc123", "image_b64": "...", "lang": "eng" }
-4. A Python worker (consumer) picks up the message from `ocr-tasks`.
-5. Worker decodes image, runs OCR, gets text.
-6. Worker publishes to `ocr-results`:
-   { "job_id": "abc123", "status": "done", "text": "Hello world..." }
-7. .NET consumes the result, updates DB (status=done, text=...).
-8. Frontend polls GET /api/jobs/abc123 → gets status=done + text → renders it.
+1. Worker boots → publishes heartbeat to `worker-metrics` every 5 s.
+2. FastAPI gateway sees new worker → ensures `ocr-tasks` has >= N partitions.
+3. User drops an image on the React UI → POST /api/images to FastAPI gateway.
+4. Gateway stores job (status=queued), publishes { job_id, image_b64, lang } to `ocr-tasks`.
+5. Kafka assigns 1 partition per worker; an idle worker polls 1 task.
+6. Worker decodes image, runs Tesseract OCR (1 task at a time), publishes result to `ocr-results`, commits offset.
+7. Gateway consumes `ocr-results`, updates job (status=done, text=...).
+8. React UI polls GET /api/jobs/{id} → renders extracted text.
 ```
 
-Failure path: if OCR throws, worker publishes `{ job_id, status: "failed", error: "..." }`. .NET marks job as failed. Frontend shows the error.
+Failure path: if OCR throws, the worker publishes `{ job_id, worker_id, status: "failed", error: "..." }` and commits. If a worker crashes mid-OCR before committing, its heartbeat expires and Kafka rebalances the uncommitted message to another worker.
 
 ---
 
-## 6. Metrics & Observability (stretch / bonus)
-
-Each worker runs a background thread that every 5 s publishes:
-```json
-{ "worker_id": "node-1", "cpu_percent": 42.3, "ram_percent": 67.1, "queue_depth": 0, "ts": 1719999999 }
-```
-
-.NET can consume these and expose `GET /api/metrics/workers` → frontend shows a tiny live table or sparkline. This demonstrates the metrics/observability aspect of distributed systems without pulling in Prometheus/Grafana (which would be overkill for scope).
-
-**Stretch goal:** If you want to impress, add a simple Grafana + Prometheus sidecar that scrapes the .NET `/metrics` endpoint. But the Kafka-metrics-topic approach is sufficient and more "distributed-systems native."
-
----
-
-## 7. Corrections & Adjustments to Your Original Plan
-
-| Your idea | Verdict | Adjustment |
-|-----------|---------|------------|
-| Web interface: React or Angular, minimal upload + results | ✅ Confirmed | **React + Vite** (light overhead, single page, no router). |
-| .NET as the server base managing the app | ✅ Good | .NET 8 ASP.NET Core. It's the single entry point for the frontend and the Kafka producer/consumer for tasks/results. |
-| "Load balancing and dispatching with just Kafka" | ⚠️ Partially | Kafka does **load distribution via consumer groups**, not push-based dispatching. Workers pull, not receive. This is actually *better* — no central dispatcher to fail, no port listening on workers. |
-| Workers listen on all IPs + specific port | ❌ Not needed | With the pull model, workers make **outbound** connections to Kafka only (via Tailscale). No inbound ports anywhere. |
-| Python scripts hosting a model | ✅ Good | Small Python process per VM/container. OCR engine behind a black-box interface (`OcrEngine.extract(bytes) -> str`). Add `psutil` for metrics. |
-| Reporting system usage for metrics | ✅ Good | Publish to a dedicated Kafka topic. .NET can display it. |
-| Workers on separate VMs or Docker containers, ≤ 2 cores (AVX2), 2 GB RAM | ✅ Added | Enforced via cgroup/Docker flags. Tesseract is well within these limits. AVX2 ensures fast LSTM inference. |
-| Tailscale + Cloudflared for networking/demo | ✅ Added | Tailscale = private mesh (workers → Kafka). Cloudflared = public demo URL (viewers → UI). Zero inbound ports on any machine. |
-
----
-
-## 8. Technology Stack (final)
+## 6. Technology Stack (final)
 
 | Layer | Tech | Why |
 |-------|------|-----|
 | Frontend | React 18 + Vite + TypeScript | Minimal overhead, single page, fast build |
-| Backend / API | .NET 8, ASP.NET Core Web API | Solid REST + async I/O, single entry point |
-| Kafka client (.NET) | Confluent.Kafka | Official librdkafka binding, well-supported |
-| Kafka client (Python) | `confluent-kafka` | More performant than `kafka-python`, same C library |
-| Message broker | Apache Kafka 3.7 (KRaft mode, Docker) | No ZooKeeper, single container for dev |
-| Image storage | Base64 in message (v1) → MinIO (stretch) | Start simple, upgrade if messages get large |
-| DB | SQLite (via Microsoft.Data.Sqlite) | Zero-config, fine for course scope |
-| OCR engine | **Tesseract 5** via `pytesseract` | CPU-only, fits in 2 GB RAM, black-box swappable interface |
-| Worker system metrics | `psutil` (Python) | CPU, RAM, disk — published to Kafka topic |
-| Worker runtime | Linux VM or Docker container, ≤ 2 vCPU (AVX2), 2 GB RAM | Enforced via cgroup / `--cpus` / `--memory` |
-| Private networking | **Tailscale** | Mesh network across VMs/containers, stable IPs, no NAT/port-forwarding |
-| Public demo access | **Cloudflared** (Cloudflare Tunnel) | Exposes UI publicly without opening inbound ports |
-| Containerization | Docker Compose for Kafka (+ MinIO optional) | One-command infra setup |
+| API Gateway | Python 3.10+ + FastAPI + Uvicorn | Thin HTTP ↔ Kafka bridge + AdminClient; same language as workers |
+| Kafka client (Python) | `confluent-kafka` | Official `librdkafka` binding, supports `AdminClient` for partition scaling |
+| Message broker | Apache Kafka 3.7 (KRaft mode, Docker) | No ZooKeeper, acts as both queue and load balancer |
+| Image storage | Base64 in message (v1) → MinIO (stretch) | Simple v1, upgradeable later |
+| State / DB | SQLite (or in-memory dict) | Zero-config job + worker registry |
+| OCR engine | **Tesseract 5** via `pytesseract` | CPU-only, fits easily in 2 GB RAM / 1 AVX2 core |
+| Worker metrics | `psutil` (Python) | CPU, RAM, status heartbeats for discovery & UI |
+| Worker runtime | Docker container / Linux VM | **1 AVX2 P-core (no Intel E-cores)**, **2 GB RAM**, 1 task at a time |
+| Networking | **Tailscale** + **Nginx** + **Cloudflared** | Tailscale mesh for cluster LAN discovery; Nginx serves React + proxies `/api` via Cloudflared |
 
 ---
 
-## 9. Implementation Phases
+## 7. Implementation Phases
 
-### Phase 0 — Scaffolding & Environment Setup (FIRST STEP)
-Goal: every component initialized as a runnable stub in the repo, all dependencies installed, and a README that makes setup trivial.
+### Phase 0 — Planning, Setup & Cleanup
+- [x] Update `PLAN.md` and `README.md` with the simplified FastAPI + Kafka-load-balanced architecture.
+- [ ] Remove the unused `backend/` (.NET) directory and replace with a minimal `gateway/` (FastAPI) scaffold.
+- [ ] Update `docker-compose.yml` to include resource-capped worker definitions (`cpus: "1.0"`, `mem_limit: 2g`, `cpuset` for AVX2 P-cores where applicable) and `KAFKA_CFG_MESSAGE_MAX_BYTES=5242880`.
+- [ ] Create `.env.example` files for gateway and worker.
 
-- [x] **Docker Compose:** Kafka broker (KRaft mode) defined in `docker-compose.yml`.
-- [x] **.NET backend scaffolded:** `backend/` — ASP.NET Core Web API (.NET 8), Confluent.Kafka + SQLite packages referenced, stub controller + producer/consumer classes.
-- [x] **Python worker scaffolded:** `worker/` — `main.py`, `ocr_engine.py` (black-box interface + Tesseract impl stub), `metrics.py`, `config.py`, `requirements.txt`.
-- [x] **React frontend scaffolded:** `frontend/` — Vite + React + TS, stub `App.tsx` with an upload form placeholder.
-- [ ] Install all dependencies: `dotnet restore`, `pip install -r worker/requirements.txt`, `npm install` in `frontend/`.
-- [ ] Start Kafka via `docker compose up -d`; create topics `ocr-tasks`, `ocr-results`, `worker-metrics`.
-- [ ] Verify each stub boots: .NET API responds, Python worker connects to Kafka, React dev server serves the page.
-- [ ] (Networking, when moving to real VMs) Set up **Tailscale** on all machines + **Cloudflared** tunnel for the public demo URL.
-
-### Phase 1 — .NET Backend (orchestrator)
-- [ ] Implement `POST /api/images` — accept multipart upload, save file, create job in SQLite, publish task to Kafka (`ocr-tasks`).
-- [ ] Implement Kafka consumer for `ocr-results` — update job status + text in DB.
-- [ ] Implement `GET /api/jobs/{id}` and `GET /api/jobs` (list with pagination).
-- [ ] (Optional) Consume `worker-metrics` topic, expose `GET /api/metrics/workers`.
-- [ ] Integration test: publish a fake result message, verify DB row updates.
+### Phase 1 — FastAPI Gateway & Host Agent (Bridge + On-Demand Scaling)
+- [ ] Implement `POST /api/images` → produce to `ocr-tasks`.
+- [ ] Implement background consumer on `ocr-results` → update job store.
+- [ ] Implement background consumer on `worker-metrics` → track active workers & host capacity; scale `ocr-tasks` partitions to `sum(max_slots)` via `AdminClient`.
+- [ ] Implement scale coordinator (`ocr-tasks` lag → `desired_workers` signal to Host Agent).
+- [ ] Implement `host_agent.py` (Docker SDK) to spawn `--rm` worker containers on free P-cores up to `MAX_WORKERS`.
+- [ ] Implement `GET /api/jobs`, `GET /api/jobs/{id}`, and `GET /api/workers`.
 
 ### Phase 2 — Python Worker
-- [ ] Write `main.py`: Kafka consumer loop on `ocr-tasks` (group `ocr-workers`).
-- [ ] Implement `ocr_engine.py` with the black-box `OcrEngine` interface + `TesseractEngine` implementation.
-- [ ] On message: decode base64 image → call `engine.extract()` → publish result to `ocr-results`.
-- [ ] Add `metrics.py` background thread publishing CPU/RAM/queue-depth to `worker-metrics` every 5 s.
-- [ ] Containerize as a Docker image (`Dockerfile` + `docker-compose` entry) with `--cpus=2 --memory=2g`.
-- [ ] Test: run 2 worker containers, submit images, verify both process tasks in parallel.
+- [ ] Implement synchronous 1-task-at-a-time consumer loop (`enable.auto.commit=False`, commit after result published, `max.poll.interval.ms=300000`).
+- [ ] Implement **60 s idle self-exit** (`consumer.close()` + `sys.exit(0)` so `--rm` deletes the container).
+- [ ] Implement `OcrEngine` + `TesseractEngine` and startup AVX2 check.
+- [ ] Implement `metrics.py` 5 s heartbeat publisher to `worker-metrics`.
+- [ ] Containerize with `Dockerfile` enforcing 1 core / 2 GB RAM.
 
 ### Phase 3 — Frontend (React)
-- [ ] Vite + React + TypeScript scaffold.
-- [ ] Upload form with drag-drop (accepts PNG/JPG/TIFF).
-- [ ] Job list with auto-polling (2–3 s), status badges (`queued` / `processing` / `done` / `failed`), result text display.
-- [ ] (Optional) Small metrics panel showing live worker CPU/RAM from `/api/metrics/workers`.
+- [ ] Upload form + job list with 2–3 s polling.
+- [ ] Live discovered-workers table (worker ID, status, CPU%, RAM%).
 
 ### Phase 4 — Integration & Demo
-- [ ] End-to-end: upload → queue → process across workers → result displayed in UI.
-- [ ] Kill a worker mid-task → verify Kafka rebalancing, task re-assigned, no data loss.
-- [ ] Submit N images concurrently → verify parallel processing, observe per-worker load in metrics.
-- [ ] Scale test: add/remove a worker container live, show throughput change.
-- [ ] Demo via Cloudflare Tunnel URL (public access without exposing ports).
-- [ ] Record a short demo video / write up the architecture decisions for the course submission.
-
-### Phase 5 — Stretch Goals (if time permits)
-- [ ] MinIO object storage instead of base64-in-message (keeps Kafka messages small).
-- [ ] Multi-partition `ocr-tasks` topic to demonstrate partition-level parallelism and per-partition ordering.
-- [ ] Dead-letter queue for permanently failed messages (e.g., corrupt image, OOM).
-- [ ] Grafana dashboard consuming the metrics topic (or Prometheus sidecar on .NET).
-- [ ] Swap Tesseract → EasyOCR behind the same `OcrEngine` interface to prove the black-box design.
-- [ ] Horizontal scale: run 4+ workers, capture a throughput-vs-worker-count chart.
+- [ ] Start 2–4 worker containers, verify automatic partition scaling and parallel 1-task-per-node execution.
+- [ ] Kill a worker mid-task → verify heartbeat expiry + Kafka partition rebalance + task completion.
+- [ ] Optional demo over Tailscale + Cloudflared.
 
 ---
 
-## 10. Decisions (locked) & Remaining Open Items
-
-### Locked ✅
-| # | Decision | Choice |
-|---|----------|--------|
-| 1 | Frontend framework | **React + Vite** (light overhead, single page) |
-| 2 | OCR engine | **Tesseract 5** via `pytesseract`, behind a black-box `OcrEngine` interface (swappable) |
-| 3 | Worker runtime | Linux VMs or Docker containers, ≤ 2 vCPU (AVX2), 2 GB RAM each |
-| 4 | Networking / demo access | **Tailscale** (private mesh) + **Cloudflared** (public tunnel for the UI) |
-| 5 | DB | SQLite (zero-config, swap to Postgres if needed) |
-| 6 | Image delivery | Base64-in-message for v1; MinIO as stretch goal |
-| 7 | Kafka topology | Single broker (KRaft mode) for the course; multi-broker as stretch |
-| 8 | Worker count for demo | 2–4 workers (spin up/down to show scaling) |
-
-### Still open (low urgency)
-| # | Question | Notes |
-|---|----------|-------|
-| A | Which cloud/provider for the VMs? | Hetzner / DigitalOcean / AWS — pick whichever you have an account on. 2× small VMs ≈ $5–10/mo. |
-| B | Do you want the metrics panel in the UI, or is a terminal `curl` enough for the demo? | Nice-to-have; doesn't block anything. |
-| C | Multi-partition `ocr-tasks` (e.g., 3 partitions) vs single partition? | Single partition is simplest. Multiple partitions show off Kafka's parallelism better in the write-up. Decide when you build Phase 0. |
-
----
-
-## 11. Project Structure (monorepo sketch)
-
-```
-Distributed-Systems-Project/
-├── PLAN.md                  ← this file
-├── docker-compose.yml       ← Kafka (+ optional MinIO)
-├── backend/                 ← .NET 8 Web API
-│   ├── Backend.csproj
-│   ├── Program.cs
-│   ├── Controllers/
-│   │   └── JobsController.cs
-│   ├── Kafka/
-│   │   ├── TaskProducer.cs
-│   │   └── ResultConsumer.cs
-│   ├── Data/
-│   │   └── AppDbContext.cs  (or raw SQLite via Microsoft.Data.Sqlite)
-│   └── Models/
-│       └── Job.cs
-├── worker/                  ← Python OCR worker
-│   ├── main.py
-│   ├── ocr_engine.py
-│   ├── metrics.py
-│   ├── config.py
-│   └── requirements.txt
-├── frontend/                ← React + Vite
-│   ├── src/
-│   │   ├── App.tsx
-│   │   ├── components/
-│   │   │   ├── UploadForm.tsx
-│   │   │   ├── JobList.tsx
-│   │   │   └── MetricsPanel.tsx
-│   │   └── api.ts
-│   ├── package.json
-│   └── vite.config.ts
-└── docs/
-    └── writeup.md           ← final course write-up
-```
-
----
-
-## 12. Risks & Mitigations
+## 8. Risks & Mitigations
 
 | Risk | Mitigation |
 |------|-----------|
-| Kafka setup eats time | Use the `bitnami/kafka` image in KRaft mode — single container, no ZooKeeper. Test producer/consumer in Phase 0 before building anything else. |
-| Workers can't reach the broker across machines | Ensure firewall allows outbound to broker:9092. For dev, run everything in one Docker Compose network first. |
-| OCR is slow and results take too long to demo | Use small test images (a few KB). Tesseract on a 200×100 image is <1 s. |
-| Base64 messages too large for Kafka default `message.max.bytes` (1 MB) | Set `message.max.bytes=5242880` (5 MB) on broker, or switch to MinIO early. |
-| Consumer group rebalancing causes duplicate processing during demo | Acknowledge it in the write-up as at-least-once semantics. Make the OCR step idempotent (it is — same input → same output). |
+| Kafka has fewer partitions than workers | Gateway auto-scales `ocr-tasks` partitions via `AdminClient` whenever a new worker heartbeat is discovered. |
+| Slow OCR triggers consumer rebalance | Set `max.poll.interval.ms=300000` (5 min) and process 1 message per poll (`poll()` → OCR → `commit()`). |
+| Intel E-cores degrade OCR throughput | Enforce P-core pinning (`--cpuset-cpus` / `taskset`) and verify AVX2 support at worker startup. |
+| Base64 images exceed Kafka 1 MB default | Set `KAFKA_CFG_MESSAGE_MAX_BYTES=5242880` (5 MB) on the broker. |
+| Partition imbalance if one image is much slower | Acknowledge as a Kafka partition-assignment trade-off vs. work-stealing queues in the course write-up. |
