@@ -1,0 +1,49 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      // FastAPI gateway (gateway/main.py) via uvicorn, with reload + breakpoints.
+      "name": "FastAPI: Gateway (uvicorn)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "uvicorn",
+      "args": ["main:app", "--reload", "--port", "8000"],
+      "cwd": "${workspaceFolder}/gateway",
+      "console": "integratedTerminal",
+      "justMyCode": false
+    },
+    {
+      // Starts the Vite dev server (task) and opens Chrome with source-map breakpoints.
+      "name": "React: Vite Dev Server + Chrome",
+      "type": "chrome",
+      "request": "launch",
+      "url": "http://localhost:5173",
+      "webRoot": "${workspaceFolder}/frontend",
+      "preLaunchTask": "frontend: npm run dev",
+      "timeout": 30000
+    },
+    {
+      // Attach to an already-running Node process (e.g. if you started Vite manually).
+      "name": "React: Attach to Vite (Node)",
+      "type": "node",
+      "request": "attach",
+      "port": 9229,
+      "restart": true,
+      "webRoot": "${workspaceFolder}/frontend"
+    }
+  ],
+  "compounds": [
+    {
+      "name": "Full Stack: Gateway + Frontend",
+      "configurations": [
+        "FastAPI: Gateway (uvicorn)",
+        "React: Vite Dev Server + Chrome"
+      ],
+      "presentation": {
+        "hidden": false,
+        "group": "fullstack"
+      },
+      "stopAll": true
+    }
+  ]
+}
