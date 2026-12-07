@@ -1,15 +1,10 @@
-# --- .NET / C# ---
-backend/bin/
-backend/obj/
-*.user
-
 # --- Python ---
-worker/__pycache__/
-worker/**/__pycache__/
+__pycache__/
+**/__pycache__/
 *.pyc
 .venv/
 venv/
-worker/.venv/
+**/.venv/
 
 # --- Node / React ---
 frontend/node_modules/
@@ -22,6 +17,7 @@ frontend/build/
 data/
 .env
 .env.local
+**/.env
 
 # --- OS / editor ---
 .DS_Store

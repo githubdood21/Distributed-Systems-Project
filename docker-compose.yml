@@ -1,6 +1,6 @@
 # Minimal Kafka broker (KRaft mode, no ZooKeeper).
 # Start:   docker compose up -d
-# Topics are created manually — see README.
+# Topics and partition scaling are managed by the FastAPI gateway.
 
 services:
   kafka:

@@ -134,14 +134,15 @@ Using `TesseractEngine` (Tesseract 5 via `pytesseract`) under this interface kee
 ## 5. Data Flow (end-to-end)
 
 ```
-1. Worker boots → publishes heartbeat to `worker-metrics` every 5 s.
-2. FastAPI gateway sees new worker → ensures `ocr-tasks` has >= N partitions.
-3. User drops an image on the React UI → POST /api/images to FastAPI gateway.
-4. Gateway stores job (status=queued), publishes { job_id, image_b64, lang } to `ocr-tasks`.
-5. Kafka assigns 1 partition per worker; an idle worker polls 1 task.
-6. Worker decodes image, runs Tesseract OCR (1 task at a time), publishes result to `ocr-results`, commits offset.
+1. Host Agent boots on each cluster → advertises capacity (`max_slots`, `cluster_id`) on `worker-metrics` every 5 s (0 workers running).
+2. FastAPI gateway sees advertised capacity → ensures `ocr-tasks` has `sum(max_slots)` partitions.
+3. User drops an image on the React UI (served via Nginx + Cloudflared) → POST /api/images to FastAPI gateway.
+4. Gateway stores job (status=queued), publishes { job_id, image_b64, lang } to `ocr-tasks`, and signals `desired_workers` on `worker-control`.
+5. Host Agent spawns `--rm` worker container(s) on free AVX2 P-cores (1 core, 2 GB RAM each).
+6. Kafka assigns 1 partition per worker; worker polls 1 task, runs Tesseract OCR (1 task at a time), publishes result to `ocr-results`, commits offset.
 7. Gateway consumes `ocr-results`, updates job (status=done, text=...).
 8. React UI polls GET /api/jobs/{id} → renders extracted text.
+9. After > 60 s idle, worker calls `consumer.close()` and exits; Docker `--rm` deletes the container and frees the P-core.
 ```
 
 Failure path: if OCR throws, the worker publishes `{ job_id, worker_id, status: "failed", error: "..." }` and commits. If a worker crashes mid-OCR before committing, its heartbeat expires and Kafka rebalances the uncommitted message to another worker.
@@ -168,10 +169,10 @@ Failure path: if OCR throws, the worker publishes `{ job_id, worker_id, status: 
 ## 7. Implementation Phases
 
 ### Phase 0 — Planning, Setup & Cleanup
-- [x] Update `PLAN.md` and `README.md` with the simplified FastAPI + Kafka-load-balanced architecture.
-- [ ] Remove the unused `backend/` (.NET) directory and replace with a minimal `gateway/` (FastAPI) scaffold.
-- [ ] Update `docker-compose.yml` to include resource-capped worker definitions (`cpus: "1.0"`, `mem_limit: 2g`, `cpuset` for AVX2 P-cores where applicable) and `KAFKA_CFG_MESSAGE_MAX_BYTES=5242880`.
-- [ ] Create `.env.example` files for gateway and worker.
+- [x] Update `PLAN.md` and `README.md` with the FastAPI + Host Agent + Kafka-load-balanced architecture.
+- [x] Scaffold `gateway/`, `host_agent/`, `worker/Dockerfile`, and `frontend/nginx.conf` + `Dockerfile`.
+- [ ] Update `docker-compose.yml` with `KAFKA_CFG_MESSAGE_MAX_BYTES=5242880`.
+- [ ] Fill in `.env.example` files for `gateway/` and `host_agent/`.
 
 ### Phase 1 — FastAPI Gateway & Host Agent (Bridge + On-Demand Scaling)
 - [ ] Implement `POST /api/images` → produce to `ocr-tasks`.

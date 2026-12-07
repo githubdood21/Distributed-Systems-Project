@@ -47,7 +47,9 @@ flowchart LR
 | `worker-control` | On-demand scale commands | `{ "host_id": str, "cluster_id": str, "desired_workers": int }` (FastAPI → Host Agent) |
 | **Worker Container** | Ephemeral OCR executor | **1 core (AVX2 P-core only, no Intel E-cores)** · **2 GB RAM** · **1 task at a time** · **auto-deletes after > 60 s idle** |
 
-**How node discovery works:** Workers make **outbound** connections to Kafka and announce themselves every 5 s on `worker-metrics` — no worker IPs or per-worker API keys are needed in `.env`. When the FastAPI gateway sees a new active worker, it automatically increases `ocr-tasks` partitions so Kafka assigns each worker its own partition.
+**How node discovery & scaling work:** Host Agents and workers make **outbound** connections to Kafka over Tailscale (`100.x.y.z`) and announce capacity/heartbeats on `worker-metrics` — no worker IPs or per-worker API keys are needed in `.env`. FastAPI sizes `ocr-tasks` partitions to `sum(max_slots)` and signals `desired_workers` on `worker-control` so Host Agents spawn `--rm` worker containers on demand.
+
+> 📄 Detailed Macedonian technical specification: [docs/Detalen_Opis_OCR_MK.docx](./docs/Detalen_Opis_OCR_MK.docx) · Vector diagram: [docs/arhitektura_schema.svg](./docs/arhitektura_schema.svg)
 
 ---
 
