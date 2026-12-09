@@ -171,27 +171,28 @@ Failure path: if OCR throws, the worker publishes `{ job_id, worker_id, status: 
 ### Phase 0 — Planning, Setup & Cleanup
 - [x] Update `PLAN.md` and `README.md` with the FastAPI + Host Agent + Kafka-load-balanced architecture.
 - [x] Scaffold `gateway/`, `host_agent/`, `worker/Dockerfile`, and `frontend/nginx.conf` + `Dockerfile`.
-- [ ] Update `docker-compose.yml` with `KAFKA_CFG_MESSAGE_MAX_BYTES=5242880`.
-- [ ] Fill in `.env.example` files for `gateway/` and `host_agent/`.
+- [x] Update `docker-compose.yml` to official `apache/kafka:3.9.0` with `KAFKA_MESSAGE_MAX_BYTES=5242880` and dual listeners (`localhost:9092`, `host.docker.internal:29092`), plus `start-dev.bat` / `stop-dev.bat`.
+- [x] Fill in `gateway/.env.example` (`host_agent/.env.example` remains for Task 3).
 
 ### Phase 1 — FastAPI Gateway & Host Agent (Bridge + On-Demand Scaling)
-- [ ] Implement `POST /api/images` → produce to `ocr-tasks`.
-- [ ] Implement background consumer on `ocr-results` → update job store.
-- [ ] Implement background consumer on `worker-metrics` → track active workers & host capacity; scale `ocr-tasks` partitions to `sum(max_slots)` via `AdminClient`.
-- [ ] Implement scale coordinator (`ocr-tasks` lag → `desired_workers` signal to Host Agent).
+- [x] Implement `POST /api/images` → produce to `ocr-tasks`.
+- [x] Implement background consumer on `ocr-results` → update job store.
+- [x] Implement background consumer on `worker-metrics` → track active workers & host capacity; scale `ocr-tasks` partitions to `sum(max_slots)` via `AdminClient`.
+- [x] Implement scale coordinator (`ocr-tasks` lag → `desired_workers` signal to Host Agent).
 - [ ] Implement `host_agent.py` (Docker SDK) to spawn `--rm` worker containers on free P-cores up to `MAX_WORKERS`.
-- [ ] Implement `GET /api/jobs`, `GET /api/jobs/{id}`, and `GET /api/workers`.
+- [x] Implement `GET /api/jobs`, `GET /api/jobs/{id}`, `GET /api/workers`, and `GET /api/health`.
 
 ### Phase 2 — Python Worker
-- [ ] Implement synchronous 1-task-at-a-time consumer loop (`enable.auto.commit=False`, commit after result published, `max.poll.interval.ms=300000`).
-- [ ] Implement **60 s idle self-exit** (`consumer.close()` + `sys.exit(0)` so `--rm` deletes the container).
-- [ ] Implement `OcrEngine` + `TesseractEngine` and startup AVX2 check.
-- [ ] Implement `metrics.py` 5 s heartbeat publisher to `worker-metrics`.
-- [ ] Containerize with `Dockerfile` enforcing 1 core / 2 GB RAM.
+- [x] Implement synchronous 1-task-at-a-time consumer loop (`enable.auto.commit=False`, commit after result published, `max.poll.interval.ms=300000`).
+- [x] Implement **60 s idle self-exit** (`consumer.close()` + `sys.exit(0)` so `--rm` deletes the container).
+- [x] Implement `OcrEngine` + `TesseractEngine` and startup AVX2 check.
+- [x] Implement `metrics.py` cgroup v2 CPU/RAM heartbeat publisher to `worker-metrics`.
+- [x] Containerize with `Dockerfile` enforcing 1 core / 2 GB RAM (`--cpus=1 --memory=2g`).
 
 ### Phase 3 — Frontend (React)
-- [ ] Upload form + job list with 2–3 s polling.
-- [ ] Live discovered-workers table (worker ID, status, CPU%, RAM%).
+- [x] Upload form with drag-drop + click-to-browse and result polling (`POST /api/images`, `GET /api/jobs/{id}`).
+- [x] Live multi-worker CPU usage graph and `BUSY / IDLE` status panel (`GET /api/workers`).
+- [ ] Multi-job history list (`GET /api/jobs`) + production `nginx.conf` & `Dockerfile`.
 
 ### Phase 4 — Integration & Demo
 - [ ] Start 2–4 worker containers, verify automatic partition scaling and parallel 1-task-per-node execution.

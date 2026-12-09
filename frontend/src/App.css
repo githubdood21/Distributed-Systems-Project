@@ -41,11 +41,15 @@ main { max-width: 1100px; margin: auto; padding: 45px 25px 65px; }
 
 .step { padding: 9px 12px; border-radius: 10px; color: #aaa5c7; background: #f5f3fb; font: 700 12px 'Space Grotesk', sans-serif; }
 
-.dropzone { height: 260px; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; border: 1.5px dashed #d8d2f1; border-radius: 17px; background: #faf9ff; transition: .2s; }
+.dropzone { height: 260px; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; border: 1.5px dashed #d8d2f1; border-radius: 17px; background: #faf9ff; transition: .2s; cursor: pointer; }
+
+.dropzone.has-image { cursor: default; }
 
 .dropzone:hover { border-color: #7657f6; background: #f5f2ff; }
 
-.upload-content { text-align: center; padding: 20px; }
+.upload-content { display: flex; flex-direction: column; align-items: center; justify-content: center; width: 100%; height: 100%; text-align: center; padding: 20px; cursor: pointer; }
+
+.sr-only-input { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
 .upload-icon { display: grid; place-items: center; width: 58px; height: 58px; margin: 0 auto 20px; border: 1px solid #eeeafa; border-radius: 17px; color: #7657f6; background: white; box-shadow: 0 8px 20px #7657f615; font-size: 30px; }
 
@@ -104,6 +108,56 @@ main { max-width: 1100px; margin: auto; padding: 45px 25px 65px; }
 .spinner { width: 34px; height: 34px; border: 3px solid #e9e4ff; border-top-color: #7657f6; border-radius: 50%; animation: spin .8s linear infinite; }
 
 @keyframes spin { to { transform: rotate(360deg); } }
+
+.metrics-panel { margin-top: 22px; }
+
+.metrics-empty { padding: 28px 18px; text-align: center; border: 1px dashed #e2dff3; border-radius: 15px; background: #faf9ff; color: #8c89a3; font-size: 13px; }
+
+.clusters-list { display: flex; flex-direction: column; gap: 18px; }
+
+.cluster-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; font-size: 12px; color: #7e7b96; }
+
+.cluster-header strong { font: 700 14px 'Space Grotesk', sans-serif; color: #24213b; }
+
+.workers-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 16px; }
+
+.worker-card { padding: 16px; border: 1px solid #eeedf5; border-radius: 16px; background: #fcfcfe; transition: border-color .2s; }
+
+.worker-card.is-busy { border-color: #cfc3ff; background: #faf8ff; }
+
+.worker-card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+
+.worker-card h3 { margin: 0; font: 700 14px 'Space Grotesk', sans-serif; color: #24213b; }
+
+.worker-meta { display: block; margin-top: 3px; font-size: 11px; color: #9291a7; }
+
+.worker-badge { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 20px; font-size: 10px; font-weight: 700; letter-spacing: .7px; }
+
+.worker-badge i { width: 7px; height: 7px; border-radius: 50%; }
+
+.worker-badge.idle { color: #1d8f66; background: #e6f8f1; }
+
+.worker-badge.idle i { background: #34b888; }
+
+.worker-badge.busy { color: #6745ee; background: #eeeaff; }
+
+.worker-badge.busy i { background: #7657f6; animation: pulse 1.2s ease-in-out infinite; }
+
+@keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .4; transform: scale(.8); } }
+
+.worker-cpu-readout { display: flex; align-items: baseline; gap: 8px; margin: 12px 0 6px; }
+
+.cpu-value { font: 700 22px 'Space Grotesk', sans-serif; color: #24213b; }
+
+.cpu-label { font-size: 11px; color: #9291a7; }
+
+.cpu-graph-wrap { display: flex; align-items: stretch; gap: 6px; }
+
+.cpu-graph { flex: 1; height: 96px; background: white; border: 1px solid #eeedf5; border-radius: 10px; }
+
+.graph-grid { stroke: #efedf7; stroke-width: 1; stroke-dasharray: 3 3; }
+
+.graph-axis { display: flex; flex-direction: column; justify-content: space-between; font-size: 9px; color: #aaa7bd; padding: 4px 0; }
 
 .features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-top: 35px; }
 
